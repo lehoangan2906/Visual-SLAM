@@ -121,6 +121,47 @@ def extract_features_single(img, akaze_thres, orb_nfeatures):
             "road": (kp_road or [], des_road)
             }
 
+
+# Follow corners from the previous frame into the current frame with optical flow
+def track_corners(img1, img2, max_corners=1500, quality_level=0.005, min_distance=7, max_error=0.5):
+  """
+      Function to match two consecutive frames by following corners with optical flow.
+
+  Args:
+      img1 (np.ndarray): Previous frame (BGR).
+      img2 (np.ndarray): Current frame (BGR).
+      max_corners (int): Maximum number of corners to follow.
+      quality_level (float): Quality level for goodFeaturesToTrack.
+      min_distance (int): Minimum distance between corners.
+      max_error (float): Largest forward-backward error to accept (unit: pixels).
+
+  Returns:
+      kp1, kp2 (cv2.KeyPoint): The same corners in the previous and the current frame.
+      good_matches (list of cv2.DMatch): Matches between them (i.e., kp1[i] <-> kp2[i]).
+  """
+  gray1 = cv2.cvtColor(img1, cv2.COLOR_BGR2GRAY)
+  gray2 = cv2.cvtColor(img2, cv2.COLOR_BGR2GRAY)
+
+  # Detect corners in the previous frame
+  corners1 = cv2.goodFeaturesToTrack(gray1, max_corners, quality_level, min_distance)
+  if corners1 is None:
+      return [], [], []
+
+  # Follow the corners forward, then backward to where they started
+  flow_params = dict(winSize=(21, 21), maxLevel=4)
+  corners2, found, _ = cv2.calcOpticalFlowPyrLK(gray1, gray2, corners1, None, **flow_params)
+  corners_back, found_back, _ = cv2.calcOpticalFlowPyrLK(gray2, gray1, corners2, None, **flow_params)
+
+  # Keep only the corners that come back to the same place
+  error = np.linalg.norm(corners1 - corners_back, axis=2)
+  is_tracked = (found == 1) & (found_back == 1) & (error < max_error)
+
+  kp1 = cv2.KeyPoint_convert(corners1[is_tracked])
+  kp2 = cv2.KeyPoint_convert(corners2[is_tracked])
+  good_matches = [cv2.DMatch(i, i, 0) for i in range(len(kp1))]
+  return kp1, kp2, good_matches
+
+
 # Extract feature using a combination of AKAZE and ORB
 def extract_akaze_orb_features(img1, img2, akaze_thres, orb_nfeatures):
     # Preprocess the frames to enhance road features

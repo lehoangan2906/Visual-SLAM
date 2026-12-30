@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
-from extractor.extractor import extract_akaze_orb_features
+from extractor.extractor import extract_akaze_orb_features, track_corners
 
 # Global variables to store the previous frame and its state
 prev_img = None
@@ -117,7 +117,7 @@ def compute_essential_matrix_5pt(pts1, pts2, K):
         print("Not enough points for 5-point algorithm.")
         return None, None
 
-    E, mask = cv2.findEssentialMat(pts1, pts2, K, method=cv2.RANSAC, threshold=1.0, prob=0.999)
+    E, mask = cv2.findEssentialMat(pts1, pts2, K, method=cv2.USAC_MAGSAC, threshold=1.0, prob=0.999)
 
     if E is None:
         print("Failed to compute essential matrix.")
@@ -473,7 +473,8 @@ def process_frame(img, K):
         return
 
     # Extract keypoints and matches between the previous and current frame
-    kp1, kp2, good_matches = extract_akaze_orb_features(prev_img, img, akaze_thres, orb_nfeatures)
+    # kp1, kp2, good_matches = extract_akaze_orb_features(prev_img, img, akaze_thres, orb_nfeatures)
+    kp1, kp2, good_matches = track_corners(prev_img, img)
 
     # Estimate camera pose from scratch
     if len(good_matches) >= 8:
