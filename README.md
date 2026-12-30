@@ -1,4 +1,9 @@
 # Monocular Visual SLAM
+
+![Resulting map](images/result.png)
+
+*The map built from `videos/test2.mp4`: 3D points in blue, the car's path in red. Units are camera steps, not meters.*
+
 SLAM is a technique used in robotics and computer vision to enable a device to build a map of an unknown environment while simultaneously determining its location within that map.
 
 Monocular SLAM (which is built in this project), relies solely on a single camera, making it lightweight but challenging due to scale ambiguity and reliance on visual cues.
