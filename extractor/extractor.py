@@ -156,8 +156,8 @@ def extract_akaze_orb_features(img1, img2, akaze_thres, orb_nfeatures):
     kp1_orb, des1_orb = orb.detectAndCompute(img1_preprocessed, mask)
     kp2_orb, des2_orb = orb.detectAndCompute(img2_preprocessed, mask)
     
-    kp1_road, des1_road = detect_road_corners(img1_enhanced, orb, orb_nfeatures)
-    kp2_road, des2_road = detect_road_corners(img2_enhanced, orb, orb_nfeatures)
+    kp1_road, des1_road = detect_road_corners(img1_enhanced, orb, max_corners=1500)
+    kp2_road, des2_road = detect_road_corners(img2_enhanced, orb, max_corners=1500)
 
     # Convert all keypoints to lists for consistent concatenation
     kp1_akaze = list(kp1_akaze) if kp1_akaze is not None else []

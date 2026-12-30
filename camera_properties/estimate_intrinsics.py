@@ -4,6 +4,9 @@ import cv2
 import random
 import numpy as np
 
+INLIER_ANGLE = np.radians(1.0)
+RANSAC_TRIALS = 1000
+
 
 def line_intersection(line1, line2):
     """
@@ -39,32 +42,66 @@ def get_slope(line):
     return (y2 - y1) / (x2 - x1)
 
 
-def find_vanishing_points(lines_group, width, height):
+def lines_pointing_at(point, segments):
     """
-    Function to find the vanishing points from a list of lines.
-
-    Args:
-        lines_group (list): List of lines (each line is represented as a tuple of coordinates).
-
-    Returns:
-        np.ndarray: The vanishing point (x, y) if found, otherwise None.
+    Function to mark the segments that point at the given point within INLIER_ANGLE
     """
-    intersections = []
+    # Compute the direciton of each segment
+    starts, ends = segments[:, :2], segments[:, 2:]
+    directions = ends - starts
 
-    # Find the intersection points of all pairs of lines in the group (near horizontal or near vertical)
-    for i in range(len(lines_group)):
-        for j in range(i + 1, len(lines_group)):
-            intersection = line_intersection(lines_group[i], lines_group[j])
+    # Compute the direction from each segment's midpoint to the point
+    to_point = point - (starts +ends) / 2
 
-            # Check if the intersection point is valid (i.e., within the frame)
-            if intersection and 0 <= intersection[0] < width and 0 <= intersection[1] < height:
-                intersections.append(intersection)
+    # Compare the angle between the two directions using the cross product
+    cross = directions[: , 0] * to_point[:, 1] - directions[:, 1] * to_point[:, 0]          # |a| * |b| * sin(angle)
+    lengths = np.linalg.norm(directions, axis = 1) * np.linalg.norm(to_point, axis = 1)     # |a| * |b|
 
-    if not intersections:
+    return np.abs(cross) < np.sin(INLIER_ANGLE) * lengths
+
+
+def fit_common_point(segments):
+    """
+    Function to find the point closest to all the segments' lines (least squares).
+    Longer segments count more
+    """
+    # Compute the normal of each segment (i.e., ít direction rotated by 90 degrees)
+    directions = segments[:, 2:] - segments[:, :2]
+    normals = np.column_stack((-directions[:, 1], directions[:, 0]))     # Shape: (N, 2)
+
+    # A point p is on the line if normal    p = normal . start
+    offsets = np.sum(normals * segments[:, :2], axis=1)                 # Shape: (N,)
+
+    return np.linalg.lstsq(normals, offsets, rcond=None)[0]
+
+
+def find_vanishing_point(lines_group, is_plausible):
+    """
+    Function to find the point that most lines in the group point at (RANSAC)
+    """
+    # Convert the lines into an array of segments
+    segments = np.array(lines_group, dtype=float).reshape(-1, 4)        # Shape: (N, 4)
+    lengths = np.linalg.norm(segments[:, 2:] - segments[:, :2], axis=1) # In pixels
+
+    # Keep the candidate with the most votes (i.e., thje largest total length of inliers)
+    best_inliers = np.zeros(len(segments), dtype=bool)
+    for _ in range(RANSAC_TRIALS):
+        # Intersect two randcxom lines to get a candidate point
+        candidate = line_intersection(*random.sample(lines_group, 2))
+        if candidate is None or not is_plausible(candidate):
+            continue
+
+        # longer lines count more, since their direction is more accurate
+        inliers = lines_pointing_at(np.array(candidate), segments)
+        if lengths[inliers].sum() > lengths[best_inliers].sum():
+            best_inliers = inliers
+
+    # Two lines always meet somewhere, so a third one has to agree
+    if best_inliers.sum() < 3:
         return None
 
-    # Return the final point which is the median of all the intersection points in the group
-    return np.mean(intersections, axis = 0)
+    # Refine the point using all the inliers
+    return fit_common_point(segments[best_inliers])
 
 
 def estimate_intrinsic_matrix(video_path, num_frames=30, verbose=True):
@@ -95,13 +132,13 @@ def estimate_intrinsic_matrix(video_path, num_frames=30, verbose=True):
         return None
 
     
-    # Sample random indices from the video
-    frame_indices = random.sample(range(total_frames), num_frames)
+    # Sample evenly spaced indices from the video
+    frame_indices = np.linspace(0, total_frames - 1, num_frames, dtype=int)
     frames = []
     height, width = None, None
 
     
-    # Sample random frames from the video
+    # Read the sampled frames from the video
     for idx in frame_indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ret, frame = cap.read()
@@ -168,17 +205,16 @@ def estimate_intrinsic_matrix(video_path, num_frames=30, verbose=True):
 
         # =============== Find the intersection points (vanishing points) from lines ===============
 
-        vp1 = find_vanishing_points(group1, width, height)
-        vp2 = find_vanishing_points(group2, width, height)
+        # The vertical point is far above or below the frame, the road point is inside it
+        vertical_vp = find_vanishing_point(group1, lambda p: not 0 <= p[1] < height)
+        road_vp = find_vanishing_point(group2, lambda p: 0 <= p[0] < width and 0 <= p[1] < height)
 
-
-        # Skip if no vanishing points are found
-        if vp1 is None or vp2 is None:
+        # skip if no vanishing points are found
+        if vertical_vp is None or road_vp is None:
             continue
 
-
-        vanishing_points_pairs.append((vp1, vp2))
-
+        vanishing_points_pairs.append((vertical_vp, road_vp))
+        
     if not vanishing_points_pairs:
         if verbose:
             print("Could not detect two vanishing points in any frame.")
@@ -187,25 +223,25 @@ def estimate_intrinsic_matrix(video_path, num_frames=30, verbose=True):
 
     # ============== Estimate the intrinsic matrix ==============
 
-    # Average the vanishing points across frames
-    vp1s, vp2s = zip(*vanishing_points_pairs)   
-    vp1 = np.mean(vp1s, axis=0)
-    vp2 = np.mean(vp2s, axis=0)
-
-
     # Assume that the principal point is at the center of the image
     cx = width / 2
     cy = height / 2
+    center = np.array([cx, cy])
 
-    # Calculate the focal length of the camera
-    f_squared = -((vp1[0] - cx) * (vp2[0] - cx) + (vp1[1] - cy) * (vp2[1] - cy))
+    # Calculate then focal length for each frame, since the camera tilts between frames
+    # The two directions are perpendicular, so f^2 = -(vp1 - center) . (vp2 - center)
+    f_squared = np.array([-np.dot(vertical_vp - center, road_vp - center)
+                          for vertical_vp, road_vp in vanishing_points_pairs])
 
-    if f_squared <= 0:
+    f_squared = f_squared[f_squared > 0]    # filter out invalid frames
+
+    if len(f_squared) == 0:
         if verbose:
             print("Invalid focal length calculation.")
         return None
 
-    f = np.sqrt(f_squared)
+    # Use the median to ignore the outlier frames
+    f = np.median(np.sqrt(f_squared))
 
     fx = f
     fy = f
@@ -218,7 +254,7 @@ def estimate_intrinsic_matrix(video_path, num_frames=30, verbose=True):
     return K
 
 if __name__ == "__main__":
-    video_path = "../videos/test2.mp4"
+    video_path = "videos/test2.mp4"
     K = estimate_intrinsic_matrix(video_path)
 
     print(f"Estimated Intrinsic Matrix (K): {K}")

@@ -12,7 +12,11 @@ prev_kp = None
 prev_good_matches = None
 camera_poses = []  # List to store camera poses (R, t) for each frame
 map_points = []    # List to store 3D points and their associations
-
+akaze_thres = 0.008     # Lower -> more AKAZE keypoints
+orb_nfeatures = 1500    # Maximum number of ORB keypoints
+max_depth = 50          # Farthest 3D point to keep (unit: one camera step)
+min_forward = 0.7       # Smallest forward part of a step to accept (1 = straight ahead)
+horizon_row = 238       # Image row where the roat meets the horizon (unit: pixels)
 
 def compose_global_pose(prev_R, prev_t, rel_R, rel_t):
     """
@@ -29,10 +33,31 @@ def compose_global_pose(prev_R, prev_t, rel_R, rel_t):
         global_t (np.ndarray): Global translation vector.
     """
 
-    new_R = prev_R @ rel_R
-    new_t = prev_t + prev_R @ rel_t
+    # invert the relative pose (i.e., new_camera -> previous camera), then chain it to the global pose
+    new_R = prev_R @ rel_R.T            # R_new = R_prev * R^T
+    new_t = prev_t - new_R @ rel_t     # t_new = t_prev - R_new * t
     return new_R, new_t
 
+
+def compute_level_rotation(K):
+    """
+    Function to compute the rotation that levels the tilted camera with the road.
+    """
+    # Compute the camera tilt from the horizon position
+    tilt = np.arctan2(horizon_row - K[1, 2], K[1, 1])       # tilt = atan((row - cy) / fy)
+
+    # Rotate around the X axis (i.e., the left-right axis) to cancel the tilt
+    c, s = np.cos(tilt), np.sin(tilt)
+    return np.array([[1, 0, 0],
+                     [0, c, -s],
+                     [0, s, c]])
+
+
+def is_forward_step(t):
+    """
+    Function to check that the camera moved mostly forward between two frames.
+    """
+    return -t[2, 0] >= min_forward
 
 
 def normalize_coordinates(pts, K):
@@ -156,13 +181,13 @@ def decompose_essential_matrix(E, pts1, pts2, K):
         return None, None
 
     # Perform SVD
-    U, _, V = np.linalg.svd(E)
+    U, _, Vt = np.linalg.svd(E)
 
     # Ensure proper orientation
     if np.linalg.det(U) < 0:
         U *= -1
-    if np.linalg.det(V) < 0:
-        V *= -1
+    if np.linalg.det(Vt) < 0:
+        Vt *= -1
 
     # Define W matrix for rotation
     W = np.array([[0, -1, 0],
@@ -170,14 +195,14 @@ def decompose_essential_matrix(E, pts1, pts2, K):
                   [0, 0, 1]])
 
     # Four possible solutions
-    R1 = U @ W @ V.T
-    R2 = U @ W.T @ V.T
+    R1 = U @ W @ Vt
+    R2 = U @ W.T @ Vt
     t1 = U[:, 2].reshape(3, 1)  # Third column of U
     t2 = -t1
 
-    # Convert a few points to normalized coordinates for triangulation
-    pts1_norm = normalize_coordinates(pts1[:5], K)
-    pts2_norm = normalize_coordinates(pts2[:5], K)
+    # Convert a points to normalized coordinates for triangulation
+    pts1_norm = normalize_coordinates(pts1[:], K)
+    pts2_norm = normalize_coordinates(pts2[:], K)
 
     # Test each solution by triangulating a few points
     def check_positive_depth(R, t, pts1_n, pts2_n):
@@ -282,7 +307,7 @@ def triangulate_points(pts1_norm, pts2_norm, R, t):
 
 
         # Return valid if depth is positive in both views
-        is_valid = (z1 > 0) and (z2 > 0)
+        is_valid = (0 < z1 < max_depth) and (0 < z2 < max_depth)
         points_3d.append(X_3d if is_valid else np.zeros(3))
         valid_mask.append(is_valid)
 
@@ -325,22 +350,23 @@ def visualize_map():
 
     # Plot 3D points
     if len(points_3d) > 0:
-        ax.scatter(points_3d[:, 0], points_3d[:, 1], points_3d[:, 2], c = 'b', s=1, label = '3D Points')
+        ax.scatter(points_3d[:, 0], points_3d[:, 2], -points_3d[:, 1], c = 'b', s=1, alpha=0.05, label = '3D Points')
 
     else:
         print("No 3D points to visualize.")
 
     # Plot camera trajectory
     if len(camera_positions) > 0:
-        ax.plot(camera_positions[:, 0], camera_positions[:, 1], camera_positions[:, 2], 'r-', label='Camera_Trajectory')
-        ax.scatter(camera_positions[:, 0], camera_positions[:, 1], camera_positions[:, 2], c='r', s=50, label='Camera Positions')
+        ax.plot(camera_positions[:, 0], camera_positions[:, 2], -camera_positions[:, 1], 'r-', label='Camera_Trajectory')
+        ax.scatter(camera_positions[:, 0], camera_positions[:, 2], -camera_positions[:, 1], c='r', s=50, label='Camera Positions')
     else:
         print("No camera poses to visualize.")
 
     # Set labels and legent
-    ax.set_xlabel('X')
-    ax.set_ylabel('Y')
-    ax.set_zlabel('Z')
+    ax.set_xlabel('Right')
+    ax.set_ylabel('Forward')
+    ax.set_zlabel('Up')
+    ax.set_aspect('equal')
     ax.legend()
     plt.title('3D Map and Camera Trajectory')
     plt.show()
@@ -421,8 +447,8 @@ def process_frame(img, K):
         prev_img = img   # Store the current frame for the next iteration
         
         # Initialize prev_kp without matching
-        akaze = cv2.AKAZE_create(threshold=0.008, diffusivity=cv2.KAZE_DIFF_PM_G2)
-        orb = cv2.ORB_create(nfeatures=1500)
+        akaze = cv2.AKAZE_create(threshold=akaze_thres, diffusivity=cv2.KAZE_DIFF_PM_G2)
+        orb = cv2.ORB_create(orb_nfeatures)
         
         # Preprocess the image (same as in extract_akaze_orb_features)
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -441,13 +467,13 @@ def process_frame(img, K):
         cv2.waitKey(1)
 
         # Initialize the first camera pose as identity
-        R = np.eye(3, dtype=np.float32)
+        R = compute_level_rotation(K)
         t = np.zeros((3, 1), dtype=np.float32)
         camera_poses.append((R, t))
         return
 
     # Extract keypoints and matches between the previous and current frame
-    kp1, kp2, good_matches = extract_akaze_orb_features(prev_img, img)
+    kp1, kp2, good_matches = extract_akaze_orb_features(prev_img, img, akaze_thres, orb_nfeatures)
 
     # Estimate camera pose from scratch
     if len(good_matches) >= 8:
@@ -476,7 +502,7 @@ def process_frame(img, K):
         # Decompose into R and t
         R, t = decompose_essential_matrix(E, pts1, pts2, K)
 
-        if R is not None and t is not None:
+        if R is not None and t is not None and is_forward_step(t):
             
             # Use global pose for each frame relative to the first frame to avoid drift
             prev_R, prev_t = camera_poses[-1]   # Previous camera pose
@@ -493,7 +519,10 @@ def process_frame(img, K):
 
 
             # Triangulate 3D points
-            points_3d, valid_mask = triangulate_points(pts1_norm, pts2_norm, new_R, new_t)
+            points_3d, valid_mask = triangulate_points(pts1_norm, pts2_norm, R, t)
+
+            # Move the points from the previous camera to the world frame
+            points_3d = points_3d @ prev_R.T + prev_t.T
 
 
             # Store valid 3D points with their associations
@@ -513,20 +542,16 @@ def process_frame(img, K):
 
                     map_points.append(associations)
 
-                print(f"Triangulated {np.sum(valid_mask)} valid 3D points out of {len(good_matches)} matches.")
+            print(f"Triangulated {np.sum(valid_mask)} valid 3D points out of {len(good_matches)} matches.")
         else:
             # Fallback: assume no motion
-            R = np.eye(3, dtype=np.float32)
-            t = np.zeros((3, 1), dtype=np.float32)
-            camera_poses.append((R, t))
-            print("Using identity pose as fallback.")
+            camera_poses.append(camera_poses[-1])
+            print("No valid pose; repeating the last camera pose.")
             
     else:
-        # Not enough matches
-        R = np.eye(3, dtype=np.float32)
-        t = np.zeros((3, 1), dtype=np.float32)
-        camera_poses.append((R, t))
-        print("Not enough matches; using identity pose.")
+        # Not enough matches; assume no motion (i.e., repeat the last camera pose)
+        camera_poses.append(camera_poses[-1])
+        print("Not enough matches; repeating the last camera pose.")
 
     # Visualize the results
     if good_matches and len(kp1) > 0 and len(kp2) > 0:
